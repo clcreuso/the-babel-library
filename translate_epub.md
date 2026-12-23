@@ -2,13 +2,25 @@
 
 ## Utilisation recommandée
 
-L’EPUB peut se trouver n’importe où sur la machine. Envoyer ensuite ce message dans Codex :
+L’EPUB peut se trouver n’importe où sur la machine. Envoyer ensuite ce message dans Claude Code ou dans Codex :
 
 ```text
 [translate_epub.md](translate_epub.md) "Mon livre.epub" French --profile fast
 ```
 
-Il s’agit d’une instruction adressée à Codex, pas d’une commande de terminal. Codex lit ce fichier, exécute le pipeline, suit les workers jusqu’à la fin, effectue la passe éditoriale et restitue l’EPUB final.
+Il s’agit d’une instruction adressée à l’agent, pas d’une commande de terminal. L’agent lit ce fichier, exécute le pipeline, suit les workers jusqu’à la fin, effectue la passe éditoriale et restitue l’EPUB final.
+
+### Quel moteur travaille ?
+
+**L’agent qui lance le pipeline est aussi celui qui traduit.** Lancé depuis Claude Code, le pipeline
+utilise uniquement `claude` pour la traduction, la relecture éditoriale et les styles ; lancé depuis
+Codex, uniquement `codex`. Dans un terminal ordinaire, le moteur par défaut reste Codex.
+
+- `--engine claude` ou `--engine codex` impose un moteur (ou la variable `EPUB_ENGINE`) ;
+- le pipeline ne bascule jamais de lui-même vers l’autre moteur, même si un quota est épuisé :
+  il s’arrête, garde le travail valide et attend une reprise ou un choix explicite ;
+- **seule exception : l’image de couverture est toujours réalisée par Codex** (voir l’étape 4) ;
+- `EPUB_CLAUDE_MODEL` (par défaut `sonnet`) et `EPUB_CODEX_MODEL` choisissent le modèle des workers.
 
 Chaque livre reçoit son propre dossier avec des noms de fichiers stables :
 
@@ -41,7 +53,7 @@ Les opérations suivantes sont désormais réalisées une seule fois par un prog
 - protection du code, des balises et des liens ;
 - réinsertion des traductions ;
 - harmonisation des titres et génération de la navigation ;
-- relecture éditoriale approfondie des métadonnées par une mission Codex séparée ;
+- relecture éditoriale approfondie des métadonnées par une mission IA séparée ;
 - localisation de la couverture à partir de la couverture originale lorsque Codex fournit `--cover-image` ;
 - analyse IA bornée des styles et de leur usage dans les gabarits XHTML ;
 - validation XML et structurelle ;
@@ -49,7 +61,7 @@ Les opérations suivantes sont désormais réalisées une seule fois par un prog
 
 ## Étapes du pipeline
 
-Les commandes Python ci-dessous documentent les opérations internes que Codex pilote. Pour un usage normal, le message unique montré plus haut suffit.
+Les commandes Python ci-dessous documentent les opérations internes que l’agent pilote. Pour un usage normal, le message unique montré plus haut suffit.
 
 ### 1. Préparation
 
@@ -65,7 +77,7 @@ Cette étape crée `books/<titre court>/`, copie la source dans `original.epub`,
 python3 epub_translate.py "livre.epub" French --stage translate
 ```
 
-En mode standard, les segments sont regroupés en lots d’environ 6 000 tokens source et traduits par huit `codex exec` simultanés. Le profil rapide utilise dix workers ; tous sont en lecture seule, n’utilisent aucun outil et retournent uniquement du JSON validé par `translation_output.schema.json`.
+En mode standard, les segments sont regroupés en lots d’environ 6 000 tokens source et traduits par huit workers Claude ou Codex simultanés. Le profil rapide utilise dix workers ; tous sont en lecture seule, n’utilisent aucun outil et retournent uniquement du JSON validé par `translation_output.schema.json`.
 
 Chaque ligne de traduction est validée et sauvegardée indépendamment. Si un lot contient quelques erreurs, ses traductions valides sont conservées et seuls les segments invalides sont envoyés dans de petits lots de réparation.
 
@@ -79,7 +91,7 @@ Le programme réinsère les traductions dans les emplacements XML d’origine. L
 
 ### 4. Relecture éditoriale et couverture
 
-La traduction en masse n’est pas utilisée comme source de vérité pour le titre. Une mission Codex distincte, avec un raisonnement moyen par défaut, confronte les champs OPF à la page de titre et aux textes liminaires. Elle sépare le titre et le sous-titre, corrige les artefacts, nettoie les caractères invisibles et produit une description ainsi que des sujets cohérents.
+La traduction en masse n’est pas utilisée comme source de vérité pour le titre. Une mission IA distincte, avec un raisonnement moyen par défaut, confronte les champs OPF à la page de titre et aux textes liminaires. Elle sépare le titre et le sous-titre, corrige les artefacts, nettoie les caractères invisibles et produit une description ainsi que des sujets cohérents.
 
 ```sh
 python3 epub_translate.py "livre.epub" French --stage editorial
@@ -87,7 +99,17 @@ python3 epub_translate.py "livre.epub" French --stage editorial
 
 La décision est enregistrée dans `translation jobs fr/editorial/metadata_decision.json`. Le prompt prêt à employer pour l’édition visuelle est enregistré dans `translation jobs fr/editorial/cover_prompt.md`.
 
-Dans Codex, ouvrir la couverture source, effectuer une traduction visuelle avec ce prompt, puis
+Dans Codex, ouvrir la couverture source et effectuer une traduction visuelle avec ce prompt. Depuis
+Claude Code, confier cette seule image à Codex :
+
+```sh
+cd "books/Livre/translation jobs fr/editorial"
+mkdir -p cover && cp "../../extracted original/cover.jpeg" cover/source.jpeg
+{ cat cover_prompt.md; echo "Use the built-in image generation tool to edit the attached image. Save the result as ./cover-fr.png."; } |
+  codex exec --ephemeral --sandbox workspace-write --skip-git-repo-check -C cover -i cover/source.jpeg -
+```
+
+Convertir le résultat au format et aux dimensions de la source si nécessaire, puis
 comparer l’image obtenue côte à côte avec la source avant de l’installer. Le titre, le sous-titre,
 l’auteur et le contributeur explicitement fournis peuvent changer ; toute autre zone textuelle
 (citation, prix, série, ancien titre, marque éditoriale) doit rester présente, mot pour mot, au même
@@ -121,7 +143,7 @@ qui ne sont pas remis en cause par les sources du livre.
 python3 epub_translate.py "livre.epub" French --stage style
 ```
 
-Cette mission Codex distincte reçoit un inventaire compact des CSS et de leur usage réel dans les
+Cette mission IA distincte reçoit un inventaire compact des CSS et de leur usage réel dans les
 gabarits XHTML. Elle recherche uniquement les contraintes qui peuvent masquer du contenu, bloquer
 la pagination, empêcher la redistribution, déformer les images, contrarier les modes nuit/sépia ou
 dépendre de ressources web absentes de l’EPUB.
@@ -172,7 +194,7 @@ fait presque rien n’efface donc plus l’histoire de la traduction. Si une lim
 problème d’authentification est reconnu avec certitude, le pipeline conserve le travail valide,
 s’arrête sans gaspiller les tentatives de réparation et indique qu’une reprise ultérieure est possible.
 L’entrée d’historique est créée dès le démarrage puis finalisée sur place. Une interruption conserve
-ainsi un état `interrupted`, arrête uniquement les processus Codex appartenant à cette exécution et
+ainsi un état `interrupted`, arrête uniquement les processus Claude ou Codex appartenant à cette exécution et
 laisse les traductions déjà validées disponibles pour `--resume`.
 Si une ligne de l’historique a été corrompue par une édition externe, les lignes valides sont
 récupérées et le JSONL original est conservé dans une sauvegarde horodatée `.corrupt-*`.
@@ -201,6 +223,7 @@ Les anciens dossiers de travail sont archivés avec un horodatage avant la nouve
 - `--profile fast` utilise des lots de 6 000 tokens, des réparations de 1 200 tokens, dix workers et un raisonnement faible ;
 - `--profile standard` utilise des lots de 6 000 tokens, des réparations de 1 000 tokens, huit workers et un raisonnement faible ;
 - `--profile editorial` utilise des lots de 3 500 tokens, des réparations de 800 tokens, quatre workers et un raisonnement moyen ;
+- `--engine` impose `claude` ou `codex` ; par défaut, le pipeline suit l’agent qui le lance ;
 - `--workers` contrôle le nombre maximal de traductions simultanées ;
 - `--batch-tokens`, `--repair-tokens` et `--reasoning-effort` permettent de remplacer les valeurs du profil ;
 - `--editorial-reasoning-effort` règle uniquement la relecture des métadonnées (moyen par défaut) ;
@@ -212,7 +235,7 @@ Les anciens dossiers de travail sont archivés avec un horodatage avant la nouve
 - `--glossary` utilise un glossaire Markdown UTF-8 propre au livre ou au domaine ;
 - `--keep-source` reste accepté pour compatibilité, mais n’a plus d’effet : le fichier EPUB d’entrée est toujours conservé ;
 - `--max-retries` relance uniquement les segments invalides sous forme de micro-lots.
-- `--worker-timeout` limite chaque lot Codex à 1 800 secondes par défaut ; un dépassement est traité comme un lot à réparer ;
+- `--worker-timeout` limite chaque lot à 1 800 secondes par défaut ; un dépassement est traité comme un lot à réparer ;
 - `--editorial-timeout` limite la relecture éditoriale à 600 secondes par défaut.
 - `--style-timeout` limite l’analyse stylistique à 600 secondes par défaut.
 

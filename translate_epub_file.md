@@ -10,6 +10,7 @@ Tu traduis un lot autonome de segments textuels déjà extraits d’un EPUB.
 - Retourne exactement une traduction pour chaque `id`, sans en ajouter ni en omettre.
 - Traduis intégralement et naturellement le champ `source` dans la langue cible.
 - Ne résume, ne censure, n’ajoute et ne supprime aucune information.
+- Emploie la typographie de la langue cible, dont l’apostrophe courbe (’) en français.
 - Applique le glossaire commun de manière cohérente.
 - Préserve les noms propres, marques, URL, identifiants et termes techniques indiqués par le glossaire.
 

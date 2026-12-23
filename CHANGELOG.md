@@ -4,6 +4,11 @@ All notable changes to this project will be documented here.
 
 ## Unreleased
 
+- Added a Claude engine. The pipeline now follows the agent that launches it (Claude Code uses
+  Claude, Codex uses Codex), accepts `--engine` and `EPUB_ENGINE`, and never falls back to the other
+  engine. Localized cover images remain a Codex task.
+- Stopped editorial and style workers when the pipeline is interrupted, and prevented the test suite
+  from ever starting a real model CLI.
 - Adopted The Babel Library as the canonical project identity and preserved the original Node.js
   implementation and its complete history under the `legacy-node-v1` tag.
 - Made Codex worker processes explicitly cancellable, retained validated partial work when an

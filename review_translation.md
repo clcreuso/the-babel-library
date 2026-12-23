@@ -2,13 +2,13 @@
 
 ## Utilisation recommandée
 
-Après une traduction terminée, envoyer ce message dans la même session Codex :
+Après une traduction terminée, envoyer ce message dans la même session (Claude Code ou Codex) :
 
 ```text
 [review_translation.md](review_translation.md)
 ```
 
-Il s’agit d’une instruction adressée à Codex, pas d’une commande de terminal. Codex inspecte
+Il s’agit d’une instruction adressée à l’agent, pas d’une commande de terminal. L’agent inspecte
 l’exécution de traduction qui vient de se terminer dans la session, cherche les problèmes et les
 occasions d’amélioration, puis formule des propositions simples, généralisables et suffisamment
 étayées. Il ne modifie rien. Le livre, la langue cible et le dossier de travail sont repris

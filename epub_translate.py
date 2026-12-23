@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast, resumable EPUB translation pipeline driven by output-only Codex workers."""
+"""Fast, resumable EPUB translation pipeline driven by output-only Claude or Codex workers."""
 
 from __future__ import annotations
 
@@ -56,25 +56,32 @@ DEFAULT_EDITORIAL_TIMEOUT = 10 * 60
 DEFAULT_STYLE_TIMEOUT = 10 * 60
 PROTECTION_SCHEMA_VERSION = 2
 
-# Only unmistakably terminal failures belong here. Unknown Codex failures remain
+# Only unmistakably terminal failures belong here. Unknown CLI failures remain
 # retryable because model and transport behavior can evolve independently of this
 # pipeline.
-TERMINAL_CODEX_FAILURES = {
+TERMINAL_WORKER_FAILURES = {
     "usage_limit": (
         "you've hit your usage limit",
         "you have hit your usage limit",
         "insufficient_quota",
+        "you've hit your limit",
+        "you've hit your session limit",
+        "you've hit your weekly limit",
+        "usage limit reached",
+        "credit balance is too low",
     ),
     "authentication": (
         "not logged in",
         "authentication required",
         "invalid api key",
         "incorrect api key",
+        "please run /login",
+        "oauth token has expired",
     ),
 }
-TERMINAL_CODEX_DETAILS = {
-    "usage_limit": "Codex usage limit reached; resume after the allowance is available again.",
-    "authentication": "Codex authentication is unavailable; authenticate the CLI, then resume.",
+TERMINAL_WORKER_DETAILS = {
+    "usage_limit": "{engine} usage limit reached; resume after the allowance is available again.",
+    "authentication": "{engine} authentication is unavailable; authenticate the CLI, then resume.",
 }
 
 
@@ -1055,12 +1062,12 @@ def build_prompt(template: str, glossary: str, project: dict, batch: list[dict],
     )
 
 
-def classify_codex_failure(log_text: str) -> dict[str, object]:
+def classify_worker_failure(log_text: str) -> dict[str, object]:
     """Classify only known terminal failures; leave unfamiliar errors retryable."""
     tail = log_text.splitlines()[-80:]
-    for kind, markers in TERMINAL_CODEX_FAILURES.items():
+    for kind, markers in TERMINAL_WORKER_FAILURES.items():
         for line in tail:
-            folded = line.casefold()
+            folded = line.casefold().replace("’", "'")
             same_line_match = any(marker in folded for marker in markers)
             diagnostic_prefix = re.match(r"^\s*(?:error|fatal)\s*:", line, flags=re.I)
             structured_code = "insufficient_quota" in folded
@@ -1068,9 +1075,47 @@ def classify_codex_failure(log_text: str) -> dict[str, object]:
                 return {
                     "kind": kind,
                     "retryable": False,
-                    "detail": TERMINAL_CODEX_DETAILS[kind],
+                    "detail": TERMINAL_WORKER_DETAILS[kind].format(engine=engine_label()),
                 }
     return {"kind": "worker_error", "retryable": True, "detail": ""}
+
+
+ENGINES = {"claude": "Claude", "codex": "Codex"}
+DEFAULT_CLAUDE_MODEL = "sonnet"
+CLAUDE_WORKER_SYSTEM_PROMPT = (
+    "You are an output-only worker. Follow the instructions in the user message and return only "
+    "the structured output matching the required schema."
+)
+_selected_engine: str | None = None
+
+
+def detect_engine() -> str:
+    """Use the agent that launched the pipeline, so one agent never spends the other's quota."""
+    inside_claude = bool(os.environ.get("CLAUDECODE"))
+    inside_codex = bool(os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SANDBOX"))
+    if inside_claude and inside_codex:
+        raise RuntimeError(
+            "Both Claude Code and Codex were detected; choose one with --engine claude or --engine codex"
+        )
+    return "claude" if inside_claude else "codex"
+
+
+def select_engine(name: str | None = None) -> str:
+    """Fix the engine for this invocation: explicit choice, EPUB_ENGINE, then the calling agent."""
+    global _selected_engine
+    choice = (name or os.environ.get("EPUB_ENGINE", "")).strip().casefold() or "auto"
+    if choice != "auto" and choice not in ENGINES:
+        raise ValueError(f"Unknown engine {choice!r}; expected auto, claude or codex")
+    _selected_engine = detect_engine() if choice == "auto" else choice
+    return _selected_engine
+
+
+def current_engine() -> str:
+    return _selected_engine or select_engine()
+
+
+def engine_label() -> str:
+    return ENGINES[current_engine()]
 
 
 def codex_model_args() -> list[str]:
@@ -1079,19 +1124,89 @@ def codex_model_args() -> list[str]:
     return ["--model", model] if model else []
 
 
-_ACTIVE_CODEX_PROCESSES: set[subprocess.Popen] = set()
-_ACTIVE_CODEX_LOCK = threading.Lock()
-_CODEX_WORKERS_CANCELLED = threading.Event()
+def claude_model() -> str:
+    return os.environ.get("EPUB_CLAUDE_MODEL", "").strip() or DEFAULT_CLAUDE_MODEL
 
 
-def reset_codex_worker_cancellation() -> None:
+def worker_command(engine: str, root: Path, schema_path: Path, output_path: Path,
+                   reasoning_effort: str) -> list[str]:
+    """Build an output-only, tool-free CLI call that reads its prompt from stdin."""
+    if engine == "codex":
+        return [
+            "codex", "exec", *codex_model_args(), "--ephemeral", "--sandbox", "read-only",
+            "--skip-git-repo-check", "--ignore-rules", "--color", "never", "-C", str(root),
+            "--output-schema", str(schema_path),
+            "-c", f'model_reasoning_effort="{reasoning_effort}"',
+            "-o", str(output_path), "-",
+        ]
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema.pop("$schema", None)  # The Claude CLI rejects the draft 2020-12 meta-schema reference.
+    return [
+        "claude", "-p", "--output-format", "json",
+        "--json-schema", json.dumps(schema, ensure_ascii=False, separators=(",", ":")),
+        "--model", claude_model(), "--effort", reasoning_effort,
+        "--tools", "", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
+        "--system-prompt", CLAUDE_WORKER_SYSTEM_PROMPT,
+    ]
+
+
+def unwrap_claude_response(response_path: Path, output_path: Path) -> str:
+    """Store the structured output where Codex would write it; return an error, if any."""
+    try:
+        envelope = json.loads(response_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "Claude returned no readable response"
+    if not isinstance(envelope, dict):
+        return "Claude returned no readable response"
+    if envelope.get("is_error"):
+        if envelope.get("api_error_status") == 401:
+            return "authentication required"
+        return normalize_space(str(envelope.get("result") or envelope.get("subtype") or "unknown error"))
+    payload = envelope.get("structured_output")
+    if not isinstance(payload, dict):
+        # Never echo the model text here: book content must not look like a CLI diagnostic.
+        return "Claude returned no structured output"
+    write_json_atomic(output_path, payload)
+    return ""
+
+
+def run_model(*, prompt_path: Path, schema_path: Path, output_path: Path, log_path: Path,
+              root: Path, reasoning_effort: str, timeout: int) -> subprocess.CompletedProcess:
+    """Run one structured, output-only request with the engine selected for this invocation."""
+    engine = current_engine()
+    command = worker_command(engine, root, schema_path, output_path, reasoning_effort)
+    if engine == "codex":
+        with prompt_path.open("rb") as stdin, log_path.open("wb") as stderr:
+            return run_worker_command(
+                command, stdin=stdin, stdout=subprocess.DEVNULL, stderr=stderr, timeout=timeout,
+            )
+    response_path = log_path.with_suffix(".response.json")
+    with (prompt_path.open("rb") as stdin, response_path.open("wb") as stdout,
+          log_path.open("wb") as stderr):
+        process = run_worker_command(
+            command, stdin=stdin, stdout=stdout, stderr=stderr, timeout=timeout,
+        )
+    error = unwrap_claude_response(response_path, output_path)
+    if error:
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(f"\nERROR: {error}\n")
+        return subprocess.CompletedProcess(command, process.returncode or 1)
+    return process
+
+
+_ACTIVE_WORKER_PROCESSES: set[subprocess.Popen] = set()
+_ACTIVE_WORKER_LOCK = threading.Lock()
+_WORKERS_CANCELLED = threading.Event()
+
+
+def reset_worker_cancellation() -> None:
     """Allow a new translation wave after a previous invocation was cancelled."""
-    with _ACTIVE_CODEX_LOCK:
-        _CODEX_WORKERS_CANCELLED.clear()
+    with _ACTIVE_WORKER_LOCK:
+        _WORKERS_CANCELLED.clear()
 
 
-def terminate_codex_process(process: subprocess.Popen, grace_seconds: float = 1.0) -> None:
-    """Terminate a Codex CLI and its descendants without targeting unrelated processes."""
+def terminate_worker_process(process: subprocess.Popen, grace_seconds: float = 1.0) -> None:
+    """Terminate a worker CLI and its descendants without targeting unrelated processes."""
     if process.poll() is not None:
         return
     try:
@@ -1115,49 +1230,50 @@ def terminate_codex_process(process: subprocess.Popen, grace_seconds: float = 1.
         pass
 
 
-def cancel_active_codex_workers() -> None:
+def cancel_active_workers() -> None:
     """Prevent new workers from starting and stop every worker owned by this process."""
-    with _ACTIVE_CODEX_LOCK:
-        _CODEX_WORKERS_CANCELLED.set()
-        active = list(_ACTIVE_CODEX_PROCESSES)
+    with _ACTIVE_WORKER_LOCK:
+        _WORKERS_CANCELLED.set()
+        active = list(_ACTIVE_WORKER_PROCESSES)
     for process in active:
-        terminate_codex_process(process)
+        terminate_worker_process(process)
 
 
-def run_codex_command(command: list[str], *, stdin, stdout, stderr,
+def run_worker_command(command: list[str], *, stdin, stdout, stderr,
                       timeout: int) -> subprocess.CompletedProcess:
-    """Run a cancellable Codex CLI process in its own process group."""
+    """Run a cancellable worker CLI process in its own process group."""
     popen_options: dict[str, object] = {}
     if os.name == "posix":
         popen_options["start_new_session"] = True
     elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
         popen_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    with _ACTIVE_CODEX_LOCK:
-        if _CODEX_WORKERS_CANCELLED.is_set():
-            raise RuntimeError("Codex worker cancelled before launch")
+    with _ACTIVE_WORKER_LOCK:
+        if _WORKERS_CANCELLED.is_set():
+            raise RuntimeError("Worker cancelled before launch")
         process = subprocess.Popen(
             command, stdin=stdin, stdout=stdout, stderr=stderr, **popen_options,
         )
-        _ACTIVE_CODEX_PROCESSES.add(process)
+        _ACTIVE_WORKER_PROCESSES.add(process)
     try:
         return_code = process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        terminate_codex_process(process)
+    except BaseException:
+        # The worker has its own session, so an interruption never reaches it on its own.
+        terminate_worker_process(process)
         raise
     finally:
-        with _ACTIVE_CODEX_LOCK:
-            _ACTIVE_CODEX_PROCESSES.discard(process)
+        with _ACTIVE_WORKER_LOCK:
+            _ACTIVE_WORKER_PROCESSES.discard(process)
     return subprocess.CompletedProcess(command, return_code)
 
 
 @contextmanager
-def cancellable_codex_worker_pool(max_workers: int, on_interruption):
+def cancellable_worker_pool(max_workers: int, on_interruption):
     """Stop owned subprocesses before waiting for worker threads on an interruption."""
     executor = ThreadPoolExecutor(max_workers=max_workers)
     try:
         yield executor
     except BaseException as exc:
-        cancel_active_codex_workers()
+        cancel_active_workers()
         executor.shutdown(wait=True, cancel_futures=True)
         on_interruption(exc)
         raise
@@ -1175,21 +1291,15 @@ def run_one_batch(paths: dict[str, Path], project: dict, template: str, glossary
     log_path = paths["jobs"] / "logs" / f"{batch_id}{suffix}.log"
     prompt = build_prompt(template, glossary, project, batch, repair_reasons)
     prompt_path.write_text(prompt, encoding="utf-8")
-    command = [
-        "codex", "exec", *codex_model_args(), "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check",
-        "--ignore-rules", "--color", "never", "-C", str(paths["root"]),
-        "--output-schema", str(paths["jobs"] / "translation_output.schema.json"),
-        "-c", f'model_reasoning_effort="{reasoning_effort}"',
-        "-o", str(report_path), "-",
-    ]
     started = time.time()
     try:
-        with prompt_path.open("rb") as stdin, log_path.open("wb") as stderr:
-            process = run_codex_command(
-                command, stdin=stdin, stdout=subprocess.DEVNULL, stderr=stderr, timeout=timeout,
-            )
+        process = run_model(
+            prompt_path=prompt_path, schema_path=paths["jobs"] / "translation_output.schema.json",
+            output_path=report_path, log_path=log_path, root=paths["root"],
+            reasoning_effort=reasoning_effort, timeout=timeout,
+        )
     except subprocess.TimeoutExpired:
-        error = f"codex exec timed out after {timeout} seconds"
+        error = f"{engine_label()} worker timed out after {timeout} seconds"
         return {
             "batch_id": batch_id, "attempt": attempt, "segments": len(batch),
             "exit_code": -1, "seconds": round(time.time() - started, 1),
@@ -1208,11 +1318,11 @@ def run_one_batch(paths: dict[str, Path], project: dict, template: str, glossary
     }
     if process.returncode != 0:
         log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
-        failure = classify_codex_failure(log_text)
+        failure = classify_worker_failure(log_text)
         result["failure_class"] = failure["kind"]
         result["retryable"] = failure["retryable"]
         detail = str(failure["detail"])
-        result["error"] = detail or f"codex exec exited with {process.returncode}"
+        result["error"] = detail or f"{engine_label()} worker exited with {process.returncode}"
         result["invalid"] = {row["id"]: result["error"] for row in batch}
         result["translations"] = {}
         return result
@@ -1415,6 +1525,7 @@ def translate(paths: dict[str, Path], workers: int, batch_tokens: int, repair_to
             "workers": workers,
             "batch_tokens": batch_tokens,
             "repair_tokens": repair_tokens,
+            "engine": current_engine(),
             "reasoning_effort": reasoning_effort,
             "glossary_version": glossary_version,
             "wall_seconds": round(time.time() - translation_started, 1),
@@ -1433,7 +1544,7 @@ def translate(paths: dict[str, Path], workers: int, batch_tokens: int, repair_to
             "blocking_failure": blocking_failure,
         }
 
-    reset_codex_worker_cancellation()
+    reset_worker_cancellation()
     record_translation_run(
         paths,
         run_stats("running", [segment["id"] for segment in unique_pending]),
@@ -1498,7 +1609,7 @@ def translate(paths: dict[str, Path], workers: int, batch_tokens: int, repair_to
         wave_started = time.time()
         valid_in_wave = 0
         blocked_in_wave = 0
-        with cancellable_codex_worker_pool(
+        with cancellable_worker_pool(
             min(max(1, workers), len(indexed_batches)), record_interruption,
         ) as executor:
             futures = {
@@ -1515,7 +1626,7 @@ def translate(paths: dict[str, Path], workers: int, batch_tokens: int, repair_to
                 except CancelledError:
                     detail = (
                         str(blocking_failure["detail"])
-                        if blocking_failure else "Cancelled after an external Codex blocker."
+                        if blocking_failure else "Cancelled after an external model blocker."
                     )
                     result = {
                         "batch_id": batch_id, "attempt": attempt, "segments": len(batch),
@@ -1555,13 +1666,13 @@ def translate(paths: dict[str, Path], workers: int, batch_tokens: int, repair_to
                 if result.get("retryable") is False and blocking_failure is None:
                     blocking_failure = {
                         "kind": result.get("failure_class", "external"),
-                        "detail": result.get("error", "Codex cannot continue this run"),
+                        "detail": result.get("error", "The model CLI cannot continue this run"),
                         "batch_id": batch_id,
                     }
                     for pending_future in futures:
                         if pending_future is not future and not pending_future.done():
                             pending_future.cancel()
-                    cancel_active_codex_workers()
+                    cancel_active_workers()
                 results.append({k: v for k, v in result.items()
                                 if k not in {"translations", "invalid", "invalid_targets"}} | {
                     "valid_segments": len(translations),
@@ -2878,29 +2989,23 @@ def run_style_review(
     prompt_path = style_dir / "style_prompt.md"
     log_path = style_dir / "style.log"
     prompt_path.write_text(prompt, encoding="utf-8")
-    command = [
-        "codex", "exec", *codex_model_args(), "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check",
-        "--ignore-rules", "--color", "never", "-C", str(paths["root"]),
-        "--output-schema", str(schema_path), "-c", f'model_reasoning_effort="{reasoning_effort}"',
-        "-o", str(decision_path), "-",
-    ]
     try:
-        with prompt_path.open("rb") as stdin, log_path.open("wb") as stderr:
-            process = subprocess.run(
-                command, stdin=stdin, stdout=subprocess.DEVNULL, stderr=stderr, timeout=timeout,
-            )
+        process = run_model(
+            prompt_path=prompt_path, schema_path=schema_path, output_path=decision_path,
+            log_path=log_path, root=paths["root"], reasoning_effort=reasoning_effort, timeout=timeout,
+        )
     except subprocess.TimeoutExpired as exc:
         record_style_failure(
             style_dir, "timeout", True,
-            f"Style Codex review timed out after {timeout} seconds.", log_path,
+            f"Style {engine_label()} review timed out after {timeout} seconds.", log_path,
         )
-        raise RuntimeError(f"Style Codex review timed out after {timeout} seconds; see {log_path}") from exc
+        raise RuntimeError(f"Style {engine_label()} review timed out after {timeout} seconds; see {log_path}") from exc
     if process.returncode != 0:
         log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
-        failure = classify_codex_failure(log_text)
+        failure = classify_worker_failure(log_text)
         record_style_failure(
             style_dir, str(failure["kind"]), bool(failure["retryable"]),
-            str(failure["detail"]) or f"Style Codex review exited with {process.returncode}.",
+            str(failure["detail"]) or f"Style {engine_label()} review exited with {process.returncode}.",
             log_path,
         )
         if failure["retryable"] is False:
@@ -2908,7 +3013,7 @@ def run_style_review(
                 f"Style review paused by {failure['kind']}: {failure['detail']}. "
                 "Resume later or provide --style-decision."
             )
-        raise RuntimeError(f"Style Codex review exited with {process.returncode}; see {log_path}")
+        raise RuntimeError(f"Style {engine_label()} review exited with {process.returncode}; see {log_path}")
     decision = validate_style_decision(
         json.loads(decision_path.read_text(encoding="utf-8")), candidates,
     )
@@ -3346,29 +3451,23 @@ def run_editorial_review(paths: dict[str, Path], project: dict, reasoning_effort
     prompt_path = editorial_dir / "editorial_prompt.md"
     log_path = editorial_dir / "editorial.log"
     prompt_path.write_text(prompt, encoding="utf-8")
-    command = [
-        "codex", "exec", *codex_model_args(), "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check",
-        "--ignore-rules", "--color", "never", "-C", str(paths["root"]),
-        "--output-schema", str(schema_path), "-c", f'model_reasoning_effort="{reasoning_effort}"',
-        "-o", str(decision_path), "-",
-    ]
     try:
-        with prompt_path.open("rb") as stdin, log_path.open("wb") as stderr:
-            process = subprocess.run(
-                command, stdin=stdin, stdout=subprocess.DEVNULL, stderr=stderr, timeout=timeout,
-            )
+        process = run_model(
+            prompt_path=prompt_path, schema_path=schema_path, output_path=decision_path,
+            log_path=log_path, root=paths["root"], reasoning_effort=reasoning_effort, timeout=timeout,
+        )
     except subprocess.TimeoutExpired as exc:
         record_editorial_failure(
             editorial_dir, "timeout", True,
-            f"Editorial Codex review timed out after {timeout} seconds.", log_path,
+            f"Editorial {engine_label()} review timed out after {timeout} seconds.", log_path,
         )
-        raise RuntimeError(f"Editorial Codex review timed out after {timeout} seconds; see {log_path}") from exc
+        raise RuntimeError(f"Editorial {engine_label()} review timed out after {timeout} seconds; see {log_path}") from exc
     if process.returncode != 0:
         log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
-        failure = classify_codex_failure(log_text)
+        failure = classify_worker_failure(log_text)
         record_editorial_failure(
             editorial_dir, str(failure["kind"]), bool(failure["retryable"]),
-            str(failure["detail"]) or f"Editorial Codex review exited with {process.returncode}.",
+            str(failure["detail"]) or f"Editorial {engine_label()} review exited with {process.returncode}.",
             log_path,
         )
         if failure["retryable"] is False:
@@ -3376,7 +3475,7 @@ def run_editorial_review(paths: dict[str, Path], project: dict, reasoning_effort
                 f"Editorial review paused by {failure['kind']}: {failure['detail']}. "
                 "Resume later or provide --editorial-decision."
             )
-        raise RuntimeError(f"Editorial Codex review exited with {process.returncode}; see {log_path}")
+        raise RuntimeError(f"Editorial {engine_label()} review exited with {process.returncode}; see {log_path}")
     decision = validate_editorial_decision(json.loads(decision_path.read_text(encoding="utf-8")))
     write_json_atomic(decision_path, decision)
     failure_path = editorial_dir / "editorial_failure.json"
@@ -4099,7 +4198,7 @@ def print_result(stage: str, result: dict) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Translate an EPUB quickly with output-only parallel Codex workers")
+    parser = argparse.ArgumentParser(description="Translate an EPUB quickly with output-only parallel Claude or Codex workers")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("epub", type=Path)
     parser.add_argument("target_language")
@@ -4109,27 +4208,30 @@ def main() -> int:
         default="all",
     )
     parser.add_argument("--profile", choices=tuple(SPEED_PROFILES), default="standard")
+    parser.add_argument("--engine", choices=("auto", *ENGINES),
+                        help="Model CLI to use; auto follows the calling agent: Claude Code uses Claude, "
+                             "Codex or a plain terminal uses Codex")
     parser.add_argument("--workers", type=int)
     parser.add_argument("--batch-tokens", type=int)
     parser.add_argument("--repair-tokens", type=int)
     parser.add_argument("--max-retries", type=int, default=2)
     parser.add_argument("--worker-timeout", type=int, default=DEFAULT_WORKER_TIMEOUT,
-                        help="Maximum seconds allowed for each Codex translation batch")
+                        help="Maximum seconds allowed for each translation batch")
     parser.add_argument("--editorial-timeout", type=int, default=DEFAULT_EDITORIAL_TIMEOUT,
-                        help="Maximum seconds allowed for the Codex metadata review")
+                        help="Maximum seconds allowed for the metadata review")
     parser.add_argument("--style-timeout", type=int, default=DEFAULT_STYLE_TIMEOUT,
-                        help="Maximum seconds allowed for the Codex style compatibility review")
+                        help="Maximum seconds allowed for the style compatibility review")
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high"))
     parser.add_argument("--editorial-reasoning-effort", choices=("low", "medium", "high"), default="medium")
     parser.add_argument("--style-reasoning-effort", choices=("low", "medium", "high"), default="medium")
     parser.add_argument("--cover-image", type=Path, help="Localized cover image to install during the editorial stage")
     parser.add_argument(
         "--editorial-decision", type=Path,
-        help="Use a schema-valid editorial decision JSON instead of calling Codex",
+        help="Use a schema-valid editorial decision JSON instead of calling the model",
     )
     parser.add_argument(
         "--style-decision", type=Path,
-        help="Use a schema-valid style decision JSON instead of calling Codex",
+        help="Use a schema-valid style decision JSON instead of calling the model",
     )
     parser.add_argument("--glossary", type=Path, help="Custom UTF-8 glossary used for translation batches")
     parser.add_argument("--book-name", help="Short folder name created under books/")
@@ -4149,6 +4251,7 @@ def main() -> int:
     target_name, target_code = resolve_language(args.target_language)
     paths = project_paths(args.epub, target_code, args.book_name)
     try:
+        select_engine(args.engine)
         if args.stage in {"all", "prepare"}:
             result = prepare(args.epub, target_name, target_code, paths, args.force, args.resume,
                              args.keep_source, args.glossary)

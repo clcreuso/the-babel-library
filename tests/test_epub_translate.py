@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -17,6 +18,86 @@ MIMETYPE = b"application/epub+zip"
 
 
 class FastEpubPipelineTests(unittest.TestCase):
+    def setUp(self):
+        # Tests must neither depend on the calling agent nor start a real, billable CLI.
+        environment = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("CLAUDE", "CODEX", "EPUB_"))
+        }
+        for patcher in (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(pipeline, "_selected_engine", None),
+            patch.object(
+                pipeline.subprocess, "Popen",
+                side_effect=AssertionError("tests must not start a real worker"),
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_engine_follows_the_calling_agent(self):
+        self.assertEqual(pipeline.select_engine(), "codex")
+        with patch.dict(os.environ, {"CLAUDECODE": "1"}):
+            self.assertEqual(pipeline.select_engine(), "claude")
+            self.assertEqual(pipeline.select_engine("codex"), "codex")
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "thread"}):
+            self.assertEqual(pipeline.select_engine("auto"), "codex")
+        with patch.dict(os.environ, {"EPUB_ENGINE": "claude"}):
+            self.assertEqual(pipeline.select_engine(), "claude")
+        with patch.dict(os.environ, {"CLAUDECODE": "1", "CODEX_THREAD_ID": "thread"}):
+            with self.assertRaisesRegex(RuntimeError, "--engine"):
+                pipeline.select_engine()
+            self.assertEqual(pipeline.select_engine("claude"), "claude")
+
+    def run_claude_batch(self, envelope: dict, returncode: int = 0):
+        """Run one batch against a fake Claude CLI; return the result and its command."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            epub = self.create_fixture(root)
+            paths = pipeline.project_paths(epub, "fr", books_root=root / "books")
+            project = pipeline.prepare(epub, "French", "fr", paths, force=False, resume=False)
+            batch = [pipeline.read_jsonl(paths["jobs"] / "segments.jsonl")[0]]
+            commands = []
+
+            def fake_process(command, **kwargs):
+                commands.append(command)
+                kwargs["stdout"].write(json.dumps(envelope(batch[0])).encode("utf-8"))
+                return SimpleNamespace(returncode=returncode)
+
+            pipeline.select_engine("claude")
+            with patch.object(pipeline, "run_worker_command", side_effect=fake_process):
+                result = pipeline.run_one_batch(
+                    paths, project, "Translate.", "Preserve code.", "claude", batch, "low", 0,
+                )
+            return result, commands[0], batch[0]
+
+    def test_claude_worker_returns_structured_translations(self):
+        result, command, segment = self.run_claude_batch(lambda row: {
+            "is_error": False,
+            "structured_output": {"translations": [{"id": row["id"], "target": row["source"]}]},
+        })
+        self.assertEqual(result["translations"], {segment["id"]: segment["source"]})
+        self.assertEqual(command[0], "claude")
+        self.assertEqual(command[command.index("--tools") + 1], "")
+        self.assertNotIn("$schema", json.loads(command[command.index("--json-schema") + 1]))
+
+    def test_claude_usage_limit_is_terminal_and_never_falls_back_to_codex(self):
+        result, command, _segment = self.run_claude_batch(lambda _row: {
+            "is_error": True, "result": "You’ve hit your session limit · resets 11pm",
+        }, returncode=1)
+        self.assertEqual(result["failure_class"], "usage_limit")
+        self.assertFalse(result["retryable"])
+        self.assertIn("Claude usage limit", result["error"])
+        self.assertEqual(command[0], "claude")
+
+    def test_claude_response_without_structured_output_is_retryable(self):
+        result, _command, segment = self.run_claude_batch(lambda _row: {
+            "is_error": False, "result": "ERROR: not logged in",
+        })
+        self.assertEqual(result["failure_class"], "worker_error")
+        self.assertTrue(result["retryable"])
+        self.assertEqual(set(result["invalid"]), {segment["id"]})
+
     def create_fixture(self, root: Path) -> Path:
         files = {
             "META-INF/container.xml": """<?xml version="1.0"?>
@@ -288,7 +369,7 @@ img.figure {
             pipeline.write_json_atomic(decision_path, decision)
             paths["final"].write_bytes(b"stale")
             (paths["jobs"] / "validation.json").write_text('{"errors": []}', encoding="utf-8")
-            with patch.object(pipeline.subprocess, "run") as run:
+            with patch.object(pipeline, "run_worker_command") as run:
                 report = pipeline.style(
                     paths, "medium", resume=False, decision_source=decision_path,
                 )
@@ -1036,7 +1117,7 @@ img.figure {
             }
             decision_path = root / "decision.json"
             decision_path.write_text(json.dumps(decision), encoding="utf-8")
-            with patch.object(pipeline.subprocess, "run") as run:
+            with patch.object(pipeline, "run_worker_command") as run:
                 loaded = pipeline.run_editorial_review(
                     paths, project, "medium", resume=False, decision_source=decision_path,
                 )
@@ -1058,7 +1139,7 @@ img.figure {
                 kwargs["stderr"].write(b"ERROR: You've hit your usage limit. Try again later.\n")
                 return SimpleNamespace(returncode=1)
 
-            with patch.object(pipeline.subprocess, "run", side_effect=fake_process):
+            with patch.object(pipeline, "run_worker_command", side_effect=fake_process):
                 with self.assertRaisesRegex(RuntimeError, "Editorial review paused by usage_limit"):
                     pipeline.run_editorial_review(paths, project, "medium", resume=False)
 
@@ -1104,7 +1185,7 @@ img.figure {
                 {"status": "blocked_external", "kind": "authentication"},
             )
             with patch.object(
-                pipeline.subprocess, "run", side_effect=subprocess.TimeoutExpired("codex", 3)
+                pipeline, "run_worker_command", side_effect=subprocess.TimeoutExpired("codex", 3)
             ):
                 with self.assertRaisesRegex(RuntimeError, "timed out"):
                     pipeline.run_editorial_review(
@@ -1503,7 +1584,7 @@ img.figure {
             template = "Translate."
             glossary = "Preserve code."
             with patch.object(
-                pipeline, "run_codex_command",
+                pipeline, "run_worker_command",
                 side_effect=subprocess.TimeoutExpired("codex", 1),
             ):
                 result = pipeline.run_one_batch(
@@ -1529,19 +1610,19 @@ img.figure {
                 return None if self.wait_calls < 2 else -15
 
         process = TimedOutProcess()
-        pipeline.reset_codex_worker_cancellation()
+        pipeline.reset_worker_cancellation()
         with (
             patch.object(pipeline.subprocess, "Popen", return_value=process) as popen,
             patch.object(pipeline.os, "killpg") as killpg,
         ):
             with self.assertRaises(subprocess.TimeoutExpired):
-                pipeline.run_codex_command(
+                pipeline.run_worker_command(
                     ["codex", "exec"], stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1,
                 )
         self.assertTrue(popen.call_args.kwargs.get("start_new_session"))
         killpg.assert_called_once_with(4242, pipeline.signal.SIGTERM)
-        self.assertNotIn(process, pipeline._ACTIVE_CODEX_PROCESSES)
+        self.assertNotIn(process, pipeline._ACTIVE_WORKER_PROCESSES)
 
     def test_usage_limit_log_is_classified_as_terminal(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1557,7 +1638,7 @@ img.figure {
                 )
                 return SimpleNamespace(returncode=1)
 
-            with patch.object(pipeline, "run_codex_command", side_effect=fake_process):
+            with patch.object(pipeline, "run_worker_command", side_effect=fake_process):
                 result = pipeline.run_one_batch(
                     paths, project, "Translate.", "Preserve code.", "quota", batch, "low", 0,
                 )
@@ -1566,7 +1647,7 @@ img.figure {
             self.assertIn("usage limit", result["error"])
 
     def test_book_content_cannot_trigger_terminal_failure_classification(self):
-        result = pipeline.classify_codex_failure(
+        result = pipeline.classify_worker_failure(
             "streaming: If the server returns an error 401 Unauthorized, reconnect.\n"
             "ERROR: stream disconnected before completion; retrying may help\n"
         )
@@ -1585,7 +1666,7 @@ img.figure {
                 (paths["jobs"] / "reports" / "malformed.json").write_text("not json", encoding="utf-8")
                 return SimpleNamespace(returncode=0)
 
-            with patch.object(pipeline, "run_codex_command", side_effect=fake_process):
+            with patch.object(pipeline, "run_worker_command", side_effect=fake_process):
                 result = pipeline.run_one_batch(
                     paths, project, "Translate.", "Preserve code.", "malformed", batch, "low", 0,
                 )

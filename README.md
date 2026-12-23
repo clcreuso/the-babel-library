@@ -3,7 +3,7 @@
 [![Tests](https://github.com/clcreuso/the-babel-library/actions/workflows/tests.yml/badge.svg)](https://github.com/clcreuso/the-babel-library/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**A Codex-powered EPUB translator.** The Babel Library is a fast, resumable translation pipeline
+**An EPUB translator powered by Claude Code or Codex.** The Babel Library is a fast, resumable translation pipeline
 for producing structurally valid EPUBs while preserving markup, metadata, navigation, and artwork.
 
 > [!NOTE]
@@ -11,7 +11,7 @@ for producing structurally valid EPUBs while preserving markup, metadata, naviga
 > current Python/Codex CLI pipeline. The complete original code and history remain available in the
 > [`legacy-node-v1`](https://github.com/clcreuso/the-babel-library/tree/legacy-node-v1) tag.
 
-The translator extracts reader-visible text into balanced JSON batches, runs parallel output-only Codex workers, safely restores inline markup, performs separate editorial metadata and bounded style-compatibility reviews, validates the translated EPUB, and rebuilds a standards-compliant archive.
+The translator extracts reader-visible text into balanced JSON batches, runs parallel output-only Claude or Codex workers, safely restores inline markup, performs separate editorial metadata and bounded style-compatibility reviews, validates the translated EPUB, and rebuilds a standards-compliant archive.
 
 > [!IMPORTANT]
 > Translate only books you are legally allowed to modify. Book files, extracted content, covers, and generated translations are deliberately excluded from this repository.
@@ -37,8 +37,9 @@ The translator extracts reader-visible text into balanced JSON batches, runs par
 ## Requirements
 
 - Python 3.10 or newer.
-- [Codex CLI](https://developers.openai.com/codex/cli/) installed and authenticated.
-- Network access for Codex translation workers.
+- [Claude Code](https://claude.com/claude-code) or [Codex CLI](https://developers.openai.com/codex/cli/)
+  installed and authenticated. Localized covers always use Codex image generation.
+- Network access for the translation workers.
 - Optional: the Codex desktop image editor for creating a localized cover.
 
 Check your setup:
@@ -50,22 +51,22 @@ python3 --version
 codex --version
 ```
 
-## Quick start in Codex
+## Quick start in Claude Code or Codex
 
-Clone the repository and open its folder in Codex:
+Clone the repository and open its folder in Claude Code or Codex:
 
 ```sh
 git clone https://github.com/clcreuso/the-babel-library.git
 cd the-babel-library
 ```
 
-The EPUB may be anywhere on your machine, including outside the repository. Send this message in Codex:
+The EPUB may be anywhere on your machine, including outside the repository. Send this message to the agent:
 
 ```text
 [translate_epub.md](translate_epub.md) "My Book.epub" French --profile fast
 ```
 
-This is a Codex prompt, not a shell command. Codex reads the linked workflow, runs the Python pipeline, follows its progress, handles the editorial metadata pass, optionally localizes the cover, and returns the final EPUB.
+This is an agent prompt, not a shell command. The agent reads the linked workflow, runs the Python pipeline, follows its progress, handles the editorial metadata pass, optionally localizes the cover, and returns the final EPUB.
 
 The project is always created in the repository's `books/` directory:
 
@@ -82,6 +83,16 @@ The repository contains an empty `books/` directory through `books/.gitkeep`; ev
 
 The input EPUB is never moved or deleted. The pipeline works from the canonical `original.epub` copy stored in the book project.
 
+## Engine selection
+
+The agent that launches the pipeline also does the work: from Claude Code, translation, editorial and
+style reviews use only `claude`; from Codex, only `codex`. A plain terminal defaults to Codex. Force a
+choice with `--engine claude|codex` or `EPUB_ENGINE`. The pipeline never falls back to the other
+engine, even when a quota is exhausted. The one exception is the localized cover image, which is
+always produced by Codex.
+
+Worker models can be set with `EPUB_CLAUDE_MODEL` (default `sonnet`) and `EPUB_CODEX_MODEL`.
+
 ## Profiles
 
 | Profile | Workers | Batch size | Reasoning | Intended use |
@@ -94,7 +105,7 @@ Every setting can be overridden with `--workers`, `--batch-tokens`, `--repair-to
 
 ## Resume a run
 
-Send the workflow another Codex message:
+Send the workflow another message:
 
 ```text
 [translate_epub.md](translate_epub.md) "books/Book title/original.epub" French --resume
@@ -128,7 +139,7 @@ while leaving room for context, established usage, quotations, interfaces, and w
 
 ## Direct Python usage
 
-The Python command is the lower-level interface used by the Codex workflow. It remains available for automation and debugging:
+The Python command is the lower-level interface used by the agent workflow. It remains available for automation and debugging:
 
 ```sh
 python3 epub_translate.py "My Book.epub" French --profile fast
@@ -136,7 +147,7 @@ python3 epub_translate.py "My Book.epub" French --profile fast
 
 ## Editorial metadata and cover
 
-The normal pipeline runs a separate Codex metadata review after text reinsertion. To run it independently:
+The normal pipeline runs a separate AI metadata review after text reinsertion. To run it independently:
 
 ```sh
 python3 epub_translate.py "books/Book title/original.epub" French \
@@ -153,7 +164,7 @@ python3 epub_translate.py "books/Book title/original.epub" French --stage valida
 python3 epub_translate.py "books/Book title/original.epub" French --stage build
 ```
 
-If the Codex editorial call is unavailable, a human or supervising agent can provide the same
+If the editorial call is unavailable, a human or supervising agent can provide the same
 schema-valid decision explicitly:
 
 ```sh
@@ -181,7 +192,7 @@ than being guessed by language-specific code.
 ## Style compatibility review
 
 After editorial metadata, the normal pipeline inventories CSS declarations and their actual use in
-XHTML templates. Codex receives only bounded candidates for issues such as clipped code, impossible
+XHTML templates. The model receives only bounded candidates for issues such as clipped code, impossible
 pagination, fixed image heights, root colors that conflict with night mode, and unavailable remote
 fonts:
 
@@ -211,14 +222,14 @@ Each stage can be selected with `--stage`. See the detailed [French workflow gui
 
 ## Post-run learning review
 
-After a completed translation, Codex can review the real execution artifacts, inspect quality and
+After a completed translation, the agent can review the real execution artifacts, inspect quality and
 efficiency signals, and propose small, generalizable, testable improvements:
 
 ```text
 [review_translation.md](review_translation.md)
 ```
 
-Run it in the same Codex session immediately after `translate_epub.md`; the book, target language,
+Run it in the same session immediately after `translate_epub.md`; the book, target language,
 working directory, and final output are inherited from that session. The review is strictly
 read-only: it does not modify files, run tests, rebuild the EPUB, or apply its proposals. A clean run
 or an isolated model variation may correctly result in no recommendation.
@@ -229,11 +240,11 @@ or an isolated model variation may correctly result in no recommendation.
 python3 -m unittest discover -s tests -v
 ```
 
-The test suite uses synthetic EPUB fixtures and does not call Codex or include copyrighted book content.
+The test suite uses synthetic EPUB fixtures and does not call Claude or Codex, or include copyrighted book content.
 
 ## Privacy and cost
 
-Reader-visible text is sent to Codex workers for translation. Do not process confidential or restricted material. Translation can consume substantial model tokens; start with a small EPUB if you need to estimate time and cost.
+Reader-visible text is sent to Claude or Codex workers for translation. Do not process confidential or restricted material. Translation can consume substantial model tokens; start with a small EPUB if you need to estimate time and cost.
 
 ## Contributing
 

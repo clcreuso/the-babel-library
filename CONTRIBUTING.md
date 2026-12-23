@@ -41,4 +41,4 @@ Tests must construct small synthetic EPUBs in temporary directories. Do not comm
 
 ## Reporting bugs
 
-Include the Python and Codex CLI versions, command-line flags, stage that failed, and a minimal synthetic reproduction. Remove book text and personal paths from logs before sharing them.
+Include the Python and Claude or Codex CLI versions, command-line flags, stage that failed, and a minimal synthetic reproduction. Remove book text and personal paths from logs before sharing them.
